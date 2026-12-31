@@ -1,171 +1,185 @@
-"""Regime monitor: planned shift, drift and correlation shift detection.
-
-The regime is read from the data with ADWIN, no scenario label is used
-here, so the same code works on the synthetic stream and on a real slice.
-"""
-
 import numpy as np
-from river import drift as river_drift
+from collections import deque
 
-SHIFT_THR = 1.0
-DRIFT_THR = 0.80
-CORR_THR = 0.15
-COHERENT_THR = 0.8
-SAMPLE_THR = 1.0
-JUMP_THR = 1.2
-CORR_ALARM_THR = 0.35
-MIN_BASELINE = 30
+BASE_WIN = 480
+RECENT = 4
+MIN_FIT = 128
+REFIT_EVERY = 2
+LAG = 8
+TOPK = 3
+GAP_SUSP = 3.5
+SHIFT_SUSP = 3.0
+GAP_PLAN = 3.5
+JUMP_PLAN = 0.8
+COORD_N = 3
+ACCEPT = 2.0
+RESID_SD_FLOOR = 0.35
+QUIET_N = 5
+RAMP_MU = 0.03
+MU_H = 40
+N_SENS = 4
 
 
-def _make_adwin():
-    """ADWIN with the keywords of the installed river version."""
-    try:
-        return river_drift.ADWIN(delta=0.002, clock=32, max_buckets=5,
-                                  min_window_length=20, grace_period=10)
-    except TypeError:
-        return river_drift.ADWIN(delta=0.002, clock=32, max_window=512,
-                                 min_window=20, grace_period=10)
+class Monitor:
+    def __init__(self):
+        self.base = deque(maxlen=BASE_WIN)
+        self.gap_lag = deque(maxlen=LAG)
+        self.t_seen = 0
+        self.last_resync = -99
+        self.mu_h = deque(maxlen=MU_H)
+        self.mu = None
+        self.comp = None
+        self.resid_sd = None
+        self.n_fit = 0
+        self.t0_fit = 0
+        self.since_fit = 0
+        self.latch = False
+        self.quiet = 0
 
+    def resync(self, win):
+        self.base.clear()
+        for row in win[-RECENT:]:
+            self.base.append(row)
+        self.gap_lag.clear()
+        self.mu = None
+        self.comp = None
+        self.resid_sd = None
+        self.n_fit = 0
+        self.since_fit = 0
+        self.latch = False
+        self.quiet = 0
+        self.mu_h.clear()
+        self.last_resync = self.t_seen
 
-class DriftMonitor:
-    """Classify each window as Normal, Planned_Shift or Suspicious_Drift."""
+    def features(self, win):
+        m = win.mean(0)
+        v = win.var(0)
+        sd = win.std(0) + 1e-9
+        z = (win - m) / sd
+        sk = (z ** 3).mean(0)
+        ku = (z ** 4).mean(0) - 3.0
+        tt = np.arange(len(win)) - (len(win) - 1) / 2
+        slope = (tt[:, None] * (win - m)).sum(0) / (tt ** 2).sum()
+        ac = float(np.mean([np.corrcoef(win[:-1, i], win[1:, i])[0, 1] for i in range(win.shape[1])]))
+        cm = np.corrcoef(win.T)
+        cc = float(np.abs(cm - np.eye(win.shape[1])).max())
+        ent = 0.0
+        for i in range(win.shape[1]):
+            h, _ = np.histogram(win[:, i], bins=12)
+            p = h / h.sum()
+            p = p[p > 0]
+            ent += float(-(p * np.log(p)).sum() / np.log(12))
+        ent /= win.shape[1]
+        return {"mean": m, "var": v, "skew": sk, "kurt": ku,
+                "trend": slope, "autocorr": ac, "entropy": ent, "crosscorr": cc}
 
-    def __init__(self, shift_thr=SHIFT_THR, drift_thr=DRIFT_THR, corr_thr=CORR_THR,
-                 coherent_thr=COHERENT_THR, sample_thr=SAMPLE_THR,
-                 jump_thr=JUMP_THR, corr_alarm_thr=CORR_ALARM_THR):
-        self.shift_thr = shift_thr
-        self.drift_thr = drift_thr
-        self.corr_thr = corr_thr
-        self.coherent_thr = coherent_thr
-        self.sample_thr = sample_thr
-        self.jump_thr = jump_thr
-        self.corr_alarm_thr = corr_alarm_thr
-        self.adwin_level = _make_adwin()
-        self.adwin_corr = _make_adwin()
-        self.base_mean = None
-        self.base_std = None
-        self.base_corr = None
-        self.cum = None
-        self.cum_n = 0
-        self.corr_ema = 0.0
-        self.win_level = 0.0
-        self.latch_corr = False
-        self.latch_level = False
-        self.planned = False
-        self.shifting = False
-        self.prev_x = None
-        self.latched = False
-        self.drift_alarm = False
-        self.regime = "Normal"
-        self.level = 0.0
-        self.corr_shift = 0.0
+    def _fit(self):
+        b = np.array(self.base)
+        n = len(b)
+        self.mu = b.mean(0)
+        self.t0_fit = self.t_seen - n + 1
+        tt = np.arange(n)
+        self.comp = []
+        for i in range(b.shape[1]):
+            res = b[:, i] - self.mu[i]
+            comps = []
+            for _ in range(TOPK):
+                spec = np.abs(np.fft.rfft(res))
+                spec[:4] = 0.0
+                k = int(np.argmax(spec))
+                if spec[k] <= 1e-9:
+                    break
+                d = 0.5 * (spec[k - 1] - spec[k + 1]) / (spec[k - 1] - 2 * spec[k] + spec[k + 1] + 1e-12) if 0 < k < len(spec) - 1 else 0.0
+                f0 = (k + d) / n
+                f = self._refine(res, tt, f0 - 2.0 / n, f0 + 2.0 / n)
+                c = np.cos(2 * np.pi * f * tt)
+                s = np.sin(2 * np.pi * f * tt)
+                a = 2.0 / n * (res * c).sum()
+                bb = 2.0 / n * (res * s).sum()
+                res = res - a * c - bb * s
+                comps.append((f, a, bb))
+            self.comp.append(comps)
+        self.n_fit = n
+        # scatter of residuals around their own least-squares line: a slow ramp
+        # lands on the line, so drift cannot inflate the scale it is judged by
+        r = self._resid(b, self.t0_fit)
+        slope = (n * (tt[:, None] * r).sum(0) - tt.sum() * r.sum(0)) / (n * (tt ** 2).sum() - tt.sum() ** 2)
+        icept = (r.sum(0) - slope * tt.sum()) / n
+        det = r - icept - slope * tt[:, None]
+        self.resid_sd = np.maximum(det.std(0), RESID_SD_FLOOR) + 1e-6
+        self.since_fit = 0
 
-    def refit(self, rows):
-        """Adopt new baseline rows after a confirmed normal regime change."""
-        rows = np.asarray(rows, dtype=float)
-        self.base_mean = rows.mean(axis=0)
-        self.base_std = rows.std(axis=0) + 0.05
-        corr = np.corrcoef(rows, rowvar=False)
-        self.base_corr = np.nan_to_num(corr, nan=0.0)
-        self.cum = rows.sum(axis=0)
-        self.cum_n = rows.shape[0]
-        self.corr_ema = 0.0
-        self.latched = False
-        self.shifting = False
+    def _refine(self, res, tt, lo, hi):
+        gr = (np.sqrt(5) - 1) / 2
+        obj = lambda f: -((res * np.cos(2 * np.pi * f * tt)).sum() ** 2
+                          + (res * np.sin(2 * np.pi * f * tt)).sum() ** 2)
+        a, b = lo, hi
+        c, d = b - gr * (b - a), a + gr * (b - a)
+        fc, fd = obj(c), obj(d)
+        for _ in range(40):
+            if fc < fd:
+                b, d, fd = d, c, fc
+                c = b - gr * (b - a)
+                fc = obj(c)
+            else:
+                a, c, fc = c, d, fd
+                d = a + gr * (b - a)
+                fd = obj(d)
+        return (a + b) / 2
 
-    def update(self, win, feats, x):
-        """Return (regime, level) for the current window and sample."""
-        rows = np.asarray(win, dtype=float)
-        if self.base_mean is None:
-            # no baseline yet, the warmup rows are too short to judge
-            if rows.shape[0] < MIN_BASELINE:
-                return self.regime, 0.0
-            self.refit(rows)
-            return self.regime, 0.0
+    def _resid(self, rows, t_start):
+        rows = np.atleast_2d(rows)
+        j = np.arange(t_start, t_start + len(rows)) - self.t0_fit
+        rec = np.zeros((len(rows), rows.shape[1]))
+        for i in range(rows.shape[1]):
+            for (f, a, bb) in self.comp[i]:
+                rec[:, i] += a * np.cos(2 * np.pi * f * j) + bb * np.sin(2 * np.pi * f * j)
+        return rows - self.mu - rec
 
-        # the running mean is a stable level signal, a rolling window mean
-        # would drift with the phase of the signal and look like a change
-        x = np.asarray(x, dtype=float)
-        self.cum = self.cum + x
-        self.cum_n += 1
-        mean = self.cum / self.cum_n
-        dev = (mean - self.base_mean) / self.base_std
-        level = float(np.mean(np.abs(dev)))
-        coherent = self._coherent(dev, self.coherent_thr)
+    def _gap(self, resid):
+        return np.abs(resid.mean(0)) / self.resid_sd
 
-        # the window mean moves fast, it tells a jump apart from a drift that
-        # only changes the relation between the sensors
-        win_dev = (rows.mean(axis=0) - self.base_mean) / self.base_std
-        self.win_level = float(np.mean(np.abs(win_dev)))
-
-        # a setpoint step is a jump on every sensor at once, ordinary
-        # oscillation is slow, so the jump test keeps them apart
-        sample_dev = (x - self.base_mean) / self.base_std
-        if self.prev_x is None:
-            jump = np.zeros(len(x))
+    def step(self, x, win):
+        self.t_seen += 1
+        t = self.t_seen
+        if win is None or len(win) < 8 or not self.model_ok():
+            reg = "Normal"
+            self.base.append(np.asarray(x, float))
+            self.since_fit += 1
+            if len(self.base) >= MIN_FIT and self.since_fit >= REFIT_EVERY:
+                self._fit()
+            return reg
+        resid_win = self._resid(win, t - len(win) + 1)
+        gap = self._gap(resid_win[-RECENT:])
+        shift = self._gap(resid_win)
+        jump = gap.max() - max(self.gap_lag) if self.gap_lag else 0.0
+        self.gap_lag.append(float(gap.max()))
+        mu_now = np.array(self.base).mean(0)
+        self.mu_h.append(mu_now)
+        ramp_mu = np.zeros(N_SENS)
+        if len(self.mu_h) >= 10:
+            ramp_mu = np.abs(mu_now - self.mu_h[0]) / (len(self.mu_h) - 1) / self.resid_sd
+        if gap.max() > GAP_SUSP or shift.max() > SHIFT_SUSP:
+            self.latch = True
+            self.quiet = 0
+        elif gap.max() < ACCEPT and ramp_mu.max() < RAMP_MU:
+            self.quiet += 1
+            if self.quiet >= QUIET_N:
+                self.latch = False
         else:
-            jump = np.abs(x - self.prev_x) / self.base_std
-        self.prev_x = x
-        sample_step = (self._coherent(sample_dev, self.sample_thr)
-                       and self._coherent(jump, self.jump_thr))
-
-        corr = feats["corr"]
-        s = len(corr)
-        pairs = [(corr[i, j], self.base_corr[i, j])
-                 for i in range(s) for j in range(i + 1, s)]
-        change = float(np.mean([abs(a - b) for a, b in pairs])) if pairs else 0.0
-        self.corr_ema = 0.92 * self.corr_ema + 0.08 * change
-        self.corr_shift = self.corr_ema
-
-        changed_level = self._update(self.adwin_level, level)
-        changed_corr = self._update(self.adwin_corr, self.corr_shift)
-
-        # a change that ADWIN accepted stays latched until the stream settles
-        if changed_corr and self.corr_shift > self.corr_thr:
-            self.latch_corr = True
-        if changed_level and level > self.drift_thr:
-            self.latch_level = True
-        if self.corr_shift < self.corr_thr * 0.5 and level < self.drift_thr * 0.5:
-            self.latch_corr = False
-            self.latch_level = False
-        self.latched = self.latch_corr or self.latch_level
-
-        if (coherent and level > self.shift_thr) or sample_step:
-            self.regime = "Planned_Shift"
-            self.planned = True
-            self.shifting = True
-        elif self.shifting:
-            # the baseline is still being updated, stay in the planned state
-            self.regime = "Planned_Shift"
-        elif self.planned and not self.latched and level < self.shift_thr:
-            # the new setpoint is the normal from here on
-            self.regime = "Planned_Shift"
-        elif self.latched:
-            self.regime = "Suspicious_Drift"
-            self.planned = False
+            self.quiet = 0
+        if (gap > GAP_PLAN).sum() >= COORD_N and jump > JUMP_PLAN:
+            reg = "Planned_Shift"
+        elif gap.max() > GAP_SUSP or shift.max() > SHIFT_SUSP or ramp_mu.max() > RAMP_MU:
+            reg = "Suspicious_Drift"
         else:
-            self.regime = "Normal"
-            self.planned = False
+            reg = "Normal"
+        if not self.latch:
+            self.base.append(np.asarray(x, float))
+            self.since_fit += 1
+            if len(self.base) >= MIN_FIT and self.since_fit >= REFIT_EVERY:
+                self._fit()
+        return reg
 
-        # only a structural drift raises the alarm on its own, a jump or a
-        # spike is already visible in the detector scores
-        self.drift_alarm = (self.latch_corr
-                            and self.corr_shift > self.corr_alarm_thr
-                            and self.win_level < self.drift_thr)
-        self.level = level
-        return self.regime, level
-
-    def _coherent(self, dev, thr):
-        """True when most sensors moved the same way by a clear margin."""
-        big = np.abs(dev) > thr
-        need = max(2, int(np.ceil(0.6 * len(dev))))
-        if int(big.sum()) < need:
-            return False
-        signs = np.sign(dev[big])
-        return bool(np.all(signs == signs[0]))
-
-    def _update(self, adwin, value):
-        out = adwin.update(float(value))
-        if isinstance(out, bool):
-            return out
-        return bool(getattr(adwin, "drift_detected", False))
+    def model_ok(self):
+        return self.resid_sd is not None

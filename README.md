@@ -1,158 +1,75 @@
 # CADR-Guard
 
-Cost aware adaptive routing for industrial telemetry. A lightweight router that
-sits in front of free anomaly detectors, runs the cheap ones by default and
-escalates to the heavy ones only when the stream asks for it.
+Cost-Aware Adaptive Intrusion and Anomaly Router — a lightweight routing layer in front of
+free anomaly detectors for industrial telemetry (Innerve 11.0, Cybersecurity / ICS track).
 
-It is not a SIEM and it does not replace one. It decides **which detectors
-should run on the next sample** and it learns from analyst feedback.
+Cheap detectors run by default; heavier ones are escalated only when drift, uncertainty or
+detector disagreement demands it. Planned operational shifts are recognised and absorbed
+instead of flooding the analyst, and delayed analyst feedback re-weights the detectors.
 
-## Quick start
+## Quickstart
 
-    pip install -r requirements.txt
-    streamlit run ui/app.py
+```bash
+pip install -r requirements.txt
+streamlit run ui/app.py
+```
 
-The dashboard opens with the scenario selector, the compute budget slider and
-Play in the sidebar. The baselines are printed by
+Pick a scenario in the sidebar, press Play. Same seed always reproduces the same stream
+and pipeline output.
 
-    python3 tests/eval_baselines.py
+## Scenarios (seeded, deterministic)
 
-## What it does
+| Scenario | What happens | Expected outcome |
+| --- | --- | --- |
+| Normal | 4 correlated sinusoidal sensors, noise only | no alerts, Mode A |
+| Planned Shift | coordinated setpoint step at t=250 | no alert, False Alarms Suppressed rises |
+| Sensor Spike | +6.0 spike on s1 at t=300 | alert in Mode A within a few steps |
+| Stealthy Drift | slow correlated ramp from t=150 | cheap detectors stay quiet, router escalates to C, alert fires late via drift + Isolation Forest |
 
-1. **Data** - `data/generator.py` builds a stream of 4 correlated sinusoidal
-   sensors with four labelled scenarios: normal, planned shift, sensor spike
-   and stealthy drift.
-2. **Context** - `models/detectors.py` turns every rolling window into mean,
-   variance, skew, kurtosis, trend, autocorrelation, entropy and cross
-   correlation features.
-3. **Regime** - `engine/drift_monitor.py` reads the regime from the data with
-   ADWIN, on the level of the running mean and on the change of the
-   correlation between the sensors. A coherent step on every sensor at once is
-   a planned shift, a correlation change without a level change is a drift.
-4. **Routing** - `engine/router.py` picks Mode A (z score), Mode B (z score,
-   PCA, isolation forest) or Mode C (all four detectors). The compute budget
-   slider shifts the escalation thresholds, so a small budget needs stronger
-   evidence before the router spends more compute.
-5. **Detection** - every detector returns a raw score, the latency is measured
-   by the caller and the cost is fixed per detector.
-6. **Calibration** - `engine/calibration.py` maps a raw score to
-   `(score - median) / IQR` over a rolling window and resets after a confirmed
-   regime change.
-7. **Fusion** - `S = sum(w_k * score_tilde_k)`, weights non negative and
-   summing to one, alert when `S` crosses the threshold.
-8. **Feedback** - `engine/feedback.py` updates the trust
-   `J = (1 - a) * J_prev + a * r` only for the detectors that were active when
-   the alert was raised. Without a label the reward comes from a proxy, a
-   detector that agrees with the strongest signal keeps its trust.
-9. **Stability** - `engine/stability.py` holds a mode switch back until the
-   new mode is the more trusted one by delta for three windows in a row, and
-   counts the switches it prevented.
+## Repo map
 
-`engine/pipeline.py` is the only place where these modules meet. It returns
-one step-state dict per sample, exactly as defined in `schema.py`, and
-`ui/app.py` only reads those dicts.
+- `schema.py` — frozen step-state contract (every step emits exactly these keys)
+- `data/generator.py` — seeded stream generator, `make_stream(n, scenario, start, seed)`
+- `models/detectors.py` — Z-score (cost 1), PCA reconstruction error (cost 2), Isolation Forest (cost 4)
+- `engine/drift_monitor.py` — residual monitor: fits each sensor's dominant sinusoids on a
+  quiet baseline, classifies Normal / Planned_Shift / Suspicious_Drift
+- `engine/calibration.py` — rolling (score − median) / IQR
+- `engine/router.py` — Mode A/B/C from drift, calibrated scores, disagreement, budget slider
+- `engine/feedback.py` — trust J = (1 − a)·J + a·r, only for detectors active at the alert
+- `engine/stability.py` — hysteresis: mode switches need sustained intent, flaps counted
+- `engine/pipeline.py` — the only module connecting everything; emits step-state dicts
+- `ui/app.py` — Streamlit + Plotly single-page dashboard
+- `tests/eval_baselines.py` — CADR vs single fixed detectors vs always-on ensemble
 
-## Detector tiers
+## Design notes (the "why")
 
-| detector        | cost | what it sees                                    |
-|-----------------|------|-------------------------------------------------|
-| z score         | 1    | one sensor against the baseline, cheap and blind to the joint structure |
-| PCA             | 2    | reconstruction error, catches a change off the baseline subspace |
-| isolation forest| 4    | context features, density in the feature space  |
-| autoencoder     | 8    | pretrained numpy autoencoder, the deep tier    |
+- The sensors are strongly oscillatory, so raw level thresholds cannot separate a real shift
+  from the sine wander. The drift monitor therefore fits each sensor's dominant sinusoids
+  (golden-section-refined frequency + least-squares amplitude) on a baseline buffer and works
+  on residuals: a 3-unit coordinated step is ~10 residual-σ, sine wander is ~1σ.
+- A sustained slow ramp cannot be seen by any window-local detector (the window adapts), so
+  the monitor watches the baseline mean drift rate — an un-absorbable drift signal. The noise
+  floor sigma is measured as the scatter of the baseline residuals around their own
+  least-squares trend line: a ramp lands on the line, so drift cannot inflate the scale it is
+  judged by. This is the Phase 1 stand-in for ADWIN (Phase 2 replaces it per the PRD).
+- Alert rules: fused calibrated score > threshold (PRD FR7), or a single calibrated score
+  above a strong-detector bar (so a spike is not diluted by quiet detectors), or sustained
+  drift credit while escalated with Isolation Forest corroboration. Alerts need 2 consecutive
+  candidate steps (debounce). Planned shifts gate alerts and reset calibration (FR6).
+- The always-on "shadow" ensemble runs every step with its own calibration and no regime
+  handling; its alerts that CADR did not raise count as False Alarms Suppressed.
 
-The full ensemble costs 15 units per sample.
+## Baselines
 
-## Measured results
+```bash
+python tests/eval_baselines.py
+```
 
-From `python3 tests/eval_baselines.py`, seed 0, 900 samples per scenario.
-Recall and F1 are against the scenario labels, *shift FAs* counts the false
-alarms during the planned shift.
+prints the comparison table (cost per step, saved %, attack caught, false alarms during
+planned shift / normal, mode switches with vs without hysteresis). Numbers quoted anywhere
+(pitch deck, README) must come from this script's output — do not invent them.
 
-    system                  alerts   TP      FP      recall   F1      cost/step   saved    shift FAs
-    -------------------------------------------------------------------------------------
-    CADR (router)           581      577     4       0.895    0.941   7.9         47%      0
-    single: zscore          47       17      30      0.026    0.049   1.0         93%      30
-    single: pca             104      62      42      0.096    0.166   2.0         87%      32
-    single: iforest         14       0       14      0.000    0.000   4.0         73%      14
-    single: autoencoder     159      83      76      0.129    0.206   8.0         47%      36
-    always-on ensemble      105      58      47      0.090    0.155   15.0        0%       32
+## Phase 2 (per PRD)
 
-    best single fixed detector: autoencoder (F1 0.206)
-
-Per scenario, CADR only:
-
-    scenario          alerts  TP  FP  modes used          cost/step
-    normal                0   0   0  A:798 C:102          7.4
-    planned               0   0   0  A:740 B:18 C:142     6.5
-    spike                19  15   4  A:766 B:27 C:107     7.6
-    stealth             562 562   0  A:283 B:521 C:96    10.1
-
-Read it like this:
-
-* **Compute**: 47 percent saved against an always-on full ensemble, inside the
-  40 to 70 percent target.
-* **Stealth attack**: the cheap z score tier misses it almost completely
-  (recall 0.026, 17 true positives out of 659 attack samples). CADR reaches
-  0.895 because the correlation monitor sees the joint structure change and
-  the router escalates to the tier that carries the evidence.
-* **Planned shift**: zero false alarms. The always-on ensemble raises 32 of
-  them in the same window, because it has no regime handling.
-* **Stable switching**: the hysteresis counter is visible on the dashboard and
-  the router stays in Mode A for most of the quiet stream.
-
-## Screenshots
-
-Planned shift, Mode A, no alert and the suppressed counter climbing:
-
-![planned shift](docs/dashboard_planned_shift.png)
-
-Stealthy drift, the router escalated to Mode B and the alert banner is open:
-
-![stealthy drift](docs/dashboard_stealth_drift.png)
-
-A screen recording of the same two scenarios is in `docs/demo_video.webm`.
-
-## Repo layout
-
-    schema.py                     step state contract, frozen
-    data/generator.py             synthetic stream and labels
-    models/detectors.py           detector wrappers and window features
-    engine/drift_monitor.py       window features, ADWIN, regime
-    engine/calibration.py         rolling median and IQR
-    engine/router.py              mode selection and escalation triggers
-    engine/feedback.py            trust weights and the learning rate
-    engine/stability.py           hysteresis on mode switches
-    engine/pipeline.py            the only place the modules meet
-    ui/app.py                     streamlit dashboard
-    tests/eval_baselines.py       baseline comparison
-    models/weights/               pretrained autoencoder weights
-    docs/                         dashboard screenshots, demo video, pitch deck
-
-## Design notes
-
-* The deep tier is a small numpy autoencoder with pretrained weights, not an
-  LSTM. The PRD allows either, and numpy keeps the install small and the
-  demo fast. Retrain the weights with `python3 models/detectors.py`.
-* The fused score is computed over the detectors that are running, with the
-  weights renormalised over that set. Without it a step in Mode A would be
-  compared against a step in Mode C on different scales.
-* A sustained drift also raises the alert on its own, because the rolling
-  calibration follows a drift and the detector scores fade once the baseline
-  has moved. The detector fusion still raises the alert on a spike.
-* Going up a mode needs stronger evidence than coming down, that asymmetry is
-  what keeps the router from flapping.
-* *False alarms suppressed* compares against an always-on ensemble without
-  regime handling, which is the baseline from the evaluation table.
-
-## Reproducibility
-
-Everything is seeded. The same seed gives the same stream and the same step
-states, the autoencoder weights are stored in the repo.
-
-    python3 -c "
-    import sys; sys.path.insert(0, '.')
-    from engine.pipeline import Pipeline
-    a = Pipeline(scenario='stealth', seed=7, n=300)
-    b = Pipeline(scenario='stealth', seed=7, n=300)
-    print(all(a.step() == b.step() for _ in range(300)))"
+Replace the heuristic drift monitor with river's ADWIN, add `eval_baselines.py` charts,
+optional pre-trained autoencoder/LSTM detector, optional SWaT slice.

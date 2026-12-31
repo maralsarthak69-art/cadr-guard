@@ -1,0 +1,21 @@
+strategy,scenario,cost/step,saved %,attack caught,first hit t,false alarms (shift),false alarms (normal),mode switches
+CADR,Normal,1.0,86,no,-,0,0,0
+zscore alone,Normal,1.0,0,no,-,0,0,0
+pca alone,Normal,2.0,0,no,-,0,4,0
+iforest alone,Normal,4.0,0,no,-,0,0,0
+always-on ensemble,Normal,7.0,0,no,-,0,0,0
+CADR,Planned_Shift,1.0,86,no,-,0,0,0
+zscore alone,Planned_Shift,1.0,0,no,-,7,0,0
+pca alone,Planned_Shift,2.0,0,no,-,1,4,0
+iforest alone,Planned_Shift,4.0,0,no,-,6,0,0
+always-on ensemble,Planned_Shift,7.0,0,no,-,1,0,0
+CADR,Spike,2.23,68,yes,301,0,0,6
+zscore alone,Spike,1.0,0,yes,300,0,0,0
+pca alone,Spike,2.0,0,yes,300,0,4,0
+iforest alone,Spike,4.0,0,no,-,0,0,0
+always-on ensemble,Spike,7.0,0,yes,300,0,0,0
+CADR,Stealthy,4.98,29,yes,268,0,0,1
+zscore alone,Stealthy,1.0,0,no,-,0,0,0
+pca alone,Stealthy,2.0,0,no,-,0,4,0
+iforest alone,Stealthy,4.0,0,no,-,0,0,0
+always-on ensemble,Stealthy,7.0,0,no,-,0,0,0
