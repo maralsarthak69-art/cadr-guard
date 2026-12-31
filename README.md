@@ -101,19 +101,6 @@ Read it like this:
 * **Stable switching**: the hysteresis counter is visible on the dashboard and
   the router stays in Mode A for most of the quiet stream.
 
-## Demo script, about 90 seconds
-
-1. Open the dashboard: Mode A, high compute saved.
-2. Planned Shift: the sensors move together, no alert, *False alarms
-   suppressed* climbs.
-3. Sensor Spike: the z score alerts in Mode A on the first sample.
-4. Stealthy Drift: the cheap tier stays quiet, the router escalates to Mode B
-   and the alert fires.
-5. Drag the budget slider: the escalation thresholds move with it.
-6. Click *Confirm attack*: the trust weights shift towards the detector that
-   carried the alert.
-7. Reset and replay.
-
 ## Screenshots
 
 Planned shift, Mode A, no alert and the suppressed counter climbing:
